@@ -1,0 +1,1001 @@
+# =============================================================================
+#  JIRA → Microsoft Fabric Lakehouse | Incremental Data Extraction Pipeline
+#  Version : 1.0.0
+#  API     : Jira Cloud REST API v3
+#  Target  : Microsoft Fabric Notebook (PySpark + Delta)
+# =============================================================================
+#
+#  HOW TO USE
+#  ──────────
+#  1. Paste this entire file into a single Fabric Notebook cell
+#     (or split at "# ── CELL BREAK ──" markers for multi-cell layout)
+#  2. Fill in every value under SECTION 1 – CONFIGURATION
+#  3. Run the notebook.  On first run it performs a full load.
+#     All subsequent runs are incremental (only changed issues are fetched).
+#
+#  TABLES CREATED
+#  ──────────────
+#  <schema>.jira_issues          – One row per ticket (upserted on issue_id)
+#  <schema>.jira_changelog       – One row per field change (append-only)
+#  <schema>.jira_users           – One row per Atlassian user (upserted)
+#  <schema>.jira_sync_watermark  – Incremental watermark control table
+#
+# =============================================================================
+
+# ── CELL BREAK ── [Run once to install dependencies]
+# %pip install requests
+
+
+# ── CELL BREAK ── [Main pipeline – paste everything below into one cell]
+
+import re
+import time
+import logging
+import requests
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+from pyspark.sql import SparkSession
+from pyspark.sql.types import (
+    BooleanType, FloatType, LongType,
+    StringType, StructField, StructType, TimestampType,
+)
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 1 – CONFIGURATION  ◄── UPDATE EVERY VALUE IN THIS BLOCK
+# ─────────────────────────────────────────────────────────────────────────────
+
+CONFIG: Dict[str, Any] = {
+    # ── JIRA connection ──────────────────────────────────────────────────────
+    # Your Jira Cloud base URL (no trailing slash)
+    "JIRA_BASE_URL":   "https://your-domain.atlassian.net",
+
+    # Your Atlassian account email address
+    "JIRA_EMAIL":      "your-email@example.com",
+
+    # API token – generate one at:
+    # https://id.atlassian.com/manage-profile/security/api-tokens
+    "JIRA_API_TOKEN":  "your-api-token-here",
+
+    # ── Scope filter (optional) ──────────────────────────────────────────────
+    # Extra JQL added to every query.  Leave "" to fetch ALL projects.
+    # Example:  'project in ("PROJ1", "PROJ2")'
+    "JQL_PROJECT_FILTER": "",
+
+    # ── Fabric Lakehouse ─────────────────────────────────────────────────────
+    # Schema / database name that will hold the four tables
+    "LAKEHOUSE_SCHEMA": "jira_raw",
+
+    # ── Custom field keys (check yours in Jira: Admin → Issues → Fields) ────
+    # Story Points  – common values: customfield_10016 / customfield_10028
+    "STORY_POINTS_FIELD": "customfield_10016",
+
+    # Sprint        – common value:  customfield_10020
+    "SPRINT_FIELD":       "customfield_10020",
+
+    # Epic Link     – common value:  customfield_10014
+    "EPIC_LINK_FIELD":    "customfield_10014",
+
+    # ── Tuning ──────────────────────────────────────────────────────────────
+    # Records per API page (Jira max = 100)
+    "PAGE_SIZE":          100,
+
+    # Polite delay between paginated calls (seconds)
+    "API_SLEEP_SECONDS":  0.3,
+
+    # HTTP retry attempts on 429 / 5xx responses
+    "MAX_RETRIES":        3,
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 2 – LOGGING
+# ─────────────────────────────────────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  [%(levelname)-8s]  %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("jira_pipeline")
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 3 – SPARK SESSION
+#  In Fabric Notebooks `spark` is already injected globally.
+#  Uncomment the line below only for local / unit-test execution.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# spark = SparkSession.builder.appName("JiraPipeline").getOrCreate()
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 4 – DELTA TABLE SCHEMAS
+# ─────────────────────────────────────────────────────────────────────────────
+
+SCHEMA_ISSUES = StructType([
+    StructField("issue_id",                   StringType(),    False),  # PK
+    StructField("issue_key",                  StringType(),    False),
+    StructField("project_id",                 StringType(),    True),
+    StructField("project_key",                StringType(),    True),
+    StructField("project_name",               StringType(),    True),
+    StructField("summary",                    StringType(),    True),
+    StructField("description",                StringType(),    True),
+    StructField("issue_type",                 StringType(),    True),
+    StructField("status",                     StringType(),    True),
+    StructField("status_category",            StringType(),    True),
+    StructField("priority",                   StringType(),    True),
+    StructField("resolution",                 StringType(),    True),
+    StructField("resolution_date",            TimestampType(), True),
+    StructField("assignee_account_id",        StringType(),    True),
+    StructField("assignee_display_name",      StringType(),    True),
+    StructField("reporter_account_id",        StringType(),    True),
+    StructField("reporter_display_name",      StringType(),    True),
+    StructField("creator_account_id",         StringType(),    True),
+    StructField("labels",                     StringType(),    True),
+    StructField("components",                 StringType(),    True),
+    StructField("fix_versions",               StringType(),    True),
+    StructField("affects_versions",           StringType(),    True),
+    StructField("epic_key",                   StringType(),    True),
+    StructField("parent_key",                 StringType(),    True),
+    StructField("story_points",               FloatType(),     True),
+    StructField("original_estimate_seconds",  LongType(),      True),
+    StructField("time_spent_seconds",         LongType(),      True),
+    StructField("sprint_name",                StringType(),    True),
+    StructField("sprint_state",               StringType(),    True),
+    StructField("environment",                StringType(),    True),
+    StructField("due_date",                   StringType(),    True),
+    StructField("created_date",               TimestampType(), True),
+    StructField("updated_date",               TimestampType(), True),
+    StructField("extracted_at",               TimestampType(), False),
+])
+
+SCHEMA_CHANGELOG = StructType([
+    StructField("changelog_id",         StringType(),    False),  # PK
+    StructField("issue_id",             StringType(),    False),
+    StructField("issue_key",            StringType(),    False),
+    StructField("author_account_id",    StringType(),    True),
+    StructField("author_display_name",  StringType(),    True),
+    StructField("change_created",       TimestampType(), True),
+    StructField("field_name",           StringType(),    True),
+    StructField("field_type",           StringType(),    True),
+    StructField("from_value",           StringType(),    True),
+    StructField("from_id",              StringType(),    True),
+    StructField("to_value",             StringType(),    True),
+    StructField("to_id",                StringType(),    True),
+    StructField("extracted_at",         TimestampType(), False),
+])
+
+SCHEMA_USERS = StructType([
+    StructField("account_id",    StringType(),    False),  # PK
+    StructField("display_name",  StringType(),    True),
+    StructField("email_address", StringType(),    True),
+    StructField("account_type",  StringType(),    True),
+    StructField("active",        BooleanType(),   True),
+    StructField("timezone",      StringType(),    True),
+    StructField("locale",        StringType(),    True),
+    StructField("avatar_url",    StringType(),    True),
+    StructField("extracted_at",  TimestampType(), False),
+])
+
+SCHEMA_WATERMARK = StructType([
+    StructField("entity_name",       StringType(),    False),  # PK
+    StructField("last_updated_date", TimestampType(), True),
+    StructField("last_run_at",       TimestampType(), True),
+    StructField("records_fetched",   LongType(),      True),
+    StructField("status",            StringType(),    True),
+])
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 5 – JIRA API CLIENT
+# ─────────────────────────────────────────────────────────────────────────────
+
+class JiraClient:
+    """
+    Thread-safe JIRA REST API v3 client with:
+      • Basic Auth (email + API token)
+      • Automatic retry with exponential back-off on 429 / 5xx
+      • Transparent pagination for all list endpoints
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        email: str,
+        api_token: str,
+        page_size: int = 100,
+        sleep_seconds: float = 0.3,
+        max_retries: int = 3,
+    ):
+        self.base_url      = base_url.rstrip("/")
+        self.page_size     = page_size
+        self.sleep_seconds = sleep_seconds
+        self.session       = self._build_session(email, api_token, max_retries)
+
+    # ── Session factory ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _build_session(email: str, api_token: str, max_retries: int) -> requests.Session:
+        session = requests.Session()
+        session.auth = (email, api_token)
+        session.headers.update({"Accept": "application/json",
+                                 "Content-Type": "application/json"})
+        retry = Retry(
+            total=max_retries,
+            backoff_factor=2,                         # 2s, 4s, 8s …
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET", "POST"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        session.mount("https://", adapter)
+        session.mount("http://",  adapter)
+        return session
+
+    # ── Raw HTTP helpers ─────────────────────────────────────────────────────
+
+    def _url(self, endpoint: str) -> str:
+        return f"{self.base_url}/rest/api/3/{endpoint.lstrip('/')}"
+
+    def _handle_rate_limit(self, response: requests.Response) -> None:
+        if response.status_code == 429:
+            wait = int(response.headers.get("Retry-After", 60))
+            log.warning(f"Rate-limited by JIRA – sleeping {wait}s …")
+            time.sleep(wait)
+
+    def _get(self, endpoint: str, params: Optional[Dict] = None) -> Any:
+        response = self.session.get(self._url(endpoint), params=params, timeout=60)
+        self._handle_rate_limit(response)
+        response.raise_for_status()
+        time.sleep(self.sleep_seconds)
+        return response.json()
+
+    def _post(self, endpoint: str, payload: Dict) -> Any:
+        response = self.session.post(self._url(endpoint), json=payload, timeout=60)
+        self._handle_rate_limit(response)
+        response.raise_for_status()
+        time.sleep(self.sleep_seconds)
+        return response.json()
+
+    # ── Public API methods ───────────────────────────────────────────────────
+
+    def get_issues(self, jql: str, fields: List[str]) -> List[Dict]:
+        """
+        Returns ALL issues matching *jql*.
+        Uses POST /rest/api/3/search with cursor-based pagination.
+        """
+        all_issues: List[Dict] = []
+        start_at = 0
+        total: Optional[int] = None
+
+        while total is None or start_at < total:
+            log.info(f"    issues page: startAt={start_at}  fetched={len(all_issues)}")
+            data  = self._post("search", {
+                "jql":        jql,
+                "startAt":    start_at,
+                "maxResults": self.page_size,
+                "fields":     fields,
+            })
+            batch = data.get("issues", [])
+            all_issues.extend(batch)
+            total    = data.get("total", 0)
+            start_at += len(batch)
+            if not batch:          # safety guard
+                break
+
+        log.info(f"    → {len(all_issues)} issues fetched in total")
+        return all_issues
+
+    def get_issue_changelog(self, issue_id_or_key: str) -> List[Dict]:
+        """
+        Returns ALL changelog history entries for a single issue.
+        Uses GET /rest/api/3/issue/{issueIdOrKey}/changelog (paginated).
+        """
+        all_histories: List[Dict] = []
+        start_at = 0
+        total: Optional[int] = None
+
+        while total is None or start_at < total:
+            data  = self._get(
+                f"issue/{issue_id_or_key}/changelog",
+                params={"startAt": start_at, "maxResults": self.page_size},
+            )
+            batch = data.get("values", [])
+            all_histories.extend(batch)
+            total    = data.get("total", 0)
+            start_at += len(batch)
+            if not batch:
+                break
+
+        return all_histories
+
+    def get_users(self) -> List[Dict]:
+        """
+        Returns ALL users via GET /rest/api/3/users/search (paginated).
+        Note: this endpoint returns every user the token has visibility of.
+        """
+        all_users: List[Dict] = []
+        start_at = 0
+
+        while True:
+            log.info(f"    users page: startAt={start_at}  fetched={len(all_users)}")
+            batch = self._get(
+                "users/search",
+                params={"startAt": start_at, "maxResults": self.page_size},
+            )
+            if not batch:
+                break
+            all_users.extend(batch)
+            start_at += len(batch)
+
+        log.info(f"    → {len(all_users)} users fetched in total")
+        return all_users
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 6 – JSON PARSER HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _safe_str(value: Any) -> Optional[str]:
+    """Return stripped string or None."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    return s or None
+
+
+def _parse_ts(ts_str: Optional[str]) -> Optional[datetime]:
+    """
+    Parse a JIRA ISO-8601 timestamp into a timezone-naive UTC datetime.
+    Handles offsets like +0530, +05:30, Z, and plain ISO strings.
+    """
+    if not ts_str:
+        return None
+    try:
+        s = ts_str.replace("Z", "+00:00")
+        # Normalise +HHMM → +HH:MM
+        s = re.sub(r"([+-])(\d{2})(\d{2})$", r"\1\2:\3", s)
+        dt = datetime.fromisoformat(s)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    except Exception:
+        return None
+
+
+def _adf_to_text(node: Any, depth: int = 0) -> Optional[str]:
+    """
+    Recursively convert an Atlassian Document Format (ADF) JSON node to
+    plain text.  Handles nested paragraphs, lists, code blocks, etc.
+    Max recursion depth capped at 20 to guard against malformed payloads.
+    """
+    if depth > 20 or node is None:
+        return None
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        parts = [_adf_to_text(child, depth + 1) for child in node]
+        return " ".join(p for p in parts if p)
+    if isinstance(node, dict):
+        node_type = node.get("type", "")
+        # Leaf text node
+        if node_type == "text":
+            return node.get("text", "")
+        # Hard break
+        if node_type in ("hardBreak", "rule"):
+            return "\n"
+        # Recurse into content
+        block_types = {
+            "paragraph", "heading", "blockquote", "codeBlock",
+            "bulletList", "orderedList", "listItem", "panel",
+        }
+        sep   = "\n" if node_type in block_types else " "
+        parts = [_adf_to_text(child, depth + 1) for child in node.get("content", [])]
+        return sep.join(p for p in parts if p)
+    return None
+
+
+def _sprint_info(sprint_field: Any) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extract sprint name and state from the sprint custom field value.
+    Handles both list-of-dict (modern) and legacy string representations.
+    Returns (name, state).
+    """
+    if not sprint_field:
+        return None, None
+    try:
+        sprints = sprint_field if isinstance(sprint_field, list) else [sprint_field]
+        # Prefer the active sprint; fall back to the last entry
+        active  = [s for s in sprints if isinstance(s, dict) and s.get("state") == "active"]
+        target  = active[0] if active else sprints[-1]
+        if isinstance(target, dict):
+            return _safe_str(target.get("name")), _safe_str(target.get("state"))
+        if isinstance(target, str):
+            # Legacy string: "...name=Sprint 1,state=ACTIVE,..."
+            n = re.search(r"name=([^,\]]+)", target)
+            s = re.search(r"state=([^,\]]+)", target)
+            return (
+                n.group(1).strip() if n else None,
+                s.group(1).strip().lower() if s else None,
+            )
+    except Exception:
+        pass
+    return None, None
+
+
+# ── Issue parser ─────────────────────────────────────────────────────────────
+
+def parse_issue(raw: Dict, cfg: Dict, extracted_at: datetime) -> Dict:
+    """
+    Flatten a raw JIRA issue JSON object into a dict that matches
+    SCHEMA_ISSUES exactly.
+    """
+    f = raw.get("fields", {})
+
+    project     = f.get("project")  or {}
+    assignee    = f.get("assignee") or {}
+    reporter    = f.get("reporter") or {}
+    creator     = f.get("creator")  or {}
+    status_obj  = f.get("status")   or {}
+    status_cat  = (status_obj.get("statusCategory") or {}).get("name")
+    issuetype   = f.get("issuetype") or {}
+    priority    = f.get("priority")  or {}
+    resolution  = f.get("resolution") or {}
+
+    # Multi-value fields → comma-separated strings
+    labels     = ", ".join(f.get("labels") or []) or None
+    components = ", ".join(c.get("name", "") for c in (f.get("components")  or [])) or None
+    fix_vers   = ", ".join(v.get("name", "") for v in (f.get("fixVersions") or [])) or None
+    aff_vers   = ", ".join(v.get("name", "") for v in (f.get("versions")    or [])) or None
+
+    # Parent / Epic
+    parent_key = _safe_str((f.get("parent") or {}).get("key"))
+    epic_key   = _safe_str(f.get(cfg["EPIC_LINK_FIELD"]))
+
+    # Story points
+    story_points: Optional[float] = None
+    sp_raw = f.get(cfg["STORY_POINTS_FIELD"])
+    if sp_raw is not None:
+        try:
+            story_points = float(sp_raw)
+        except (ValueError, TypeError):
+            pass
+
+    sprint_name, sprint_state = _sprint_info(f.get(cfg["SPRINT_FIELD"]))
+
+    return {
+        "issue_id":                  _safe_str(raw.get("id")),
+        "issue_key":                 _safe_str(raw.get("key")),
+        "project_id":                _safe_str(project.get("id")),
+        "project_key":               _safe_str(project.get("key")),
+        "project_name":              _safe_str(project.get("name")),
+        "summary":                   _safe_str(f.get("summary")),
+        "description":               _adf_to_text(f.get("description")),
+        "issue_type":                _safe_str(issuetype.get("name")),
+        "status":                    _safe_str(status_obj.get("name")),
+        "status_category":           _safe_str(status_cat),
+        "priority":                  _safe_str(priority.get("name")),
+        "resolution":                _safe_str(resolution.get("name")),
+        "resolution_date":           _parse_ts(f.get("resolutiondate")),
+        "assignee_account_id":       _safe_str(assignee.get("accountId")),
+        "assignee_display_name":     _safe_str(assignee.get("displayName")),
+        "reporter_account_id":       _safe_str(reporter.get("accountId")),
+        "reporter_display_name":     _safe_str(reporter.get("displayName")),
+        "creator_account_id":        _safe_str(creator.get("accountId")),
+        "labels":                    labels,
+        "components":                components,
+        "fix_versions":              fix_vers,
+        "affects_versions":          aff_vers,
+        "epic_key":                  epic_key,
+        "parent_key":                parent_key,
+        "story_points":              story_points,
+        "original_estimate_seconds": f.get("timeoriginalestimate"),
+        "time_spent_seconds":        f.get("timespent"),
+        "sprint_name":               sprint_name,
+        "sprint_state":              sprint_state,
+        "environment":               _adf_to_text(f.get("environment")),
+        "due_date":                  _safe_str(f.get("duedate")),
+        "created_date":              _parse_ts(f.get("created")),
+        "updated_date":              _parse_ts(f.get("updated")),
+        "extracted_at":              extracted_at,
+    }
+
+
+# ── Changelog parser ─────────────────────────────────────────────────────────
+
+def parse_changelog(
+    issue_id: str,
+    issue_key: str,
+    histories: List[Dict],
+    extracted_at: datetime,
+) -> List[Dict]:
+    """
+    Flatten a list of changelog history objects into individual field-change
+    rows that match SCHEMA_CHANGELOG.
+
+    Each history entry can contain multiple `items` (field changes); every
+    item becomes its own row.  The synthetic PK is: {historyId}_{fieldName}.
+    """
+    rows: List[Dict] = []
+    for history in histories:
+        author      = history.get("author") or {}
+        change_time = _parse_ts(history.get("created"))
+        history_id  = _safe_str(history.get("id"))
+        for item in history.get("items", []):
+            field_name = item.get("field", "unknown")
+            rows.append({
+                "changelog_id":        f"{history_id}_{field_name}",
+                "issue_id":            issue_id,
+                "issue_key":           issue_key,
+                "author_account_id":   _safe_str(author.get("accountId")),
+                "author_display_name": _safe_str(author.get("displayName")),
+                "change_created":      change_time,
+                "field_name":          _safe_str(field_name),
+                "field_type":          _safe_str(item.get("fieldtype")),
+                "from_value":          _safe_str(item.get("fromString")),
+                "from_id":             _safe_str(item.get("from")),
+                "to_value":            _safe_str(item.get("toString")),
+                "to_id":               _safe_str(item.get("to")),
+                "extracted_at":        extracted_at,
+            })
+    return rows
+
+
+# ── User parser ──────────────────────────────────────────────────────────────
+
+def parse_user(raw: Dict, extracted_at: datetime) -> Dict:
+    """Flatten a raw JIRA user JSON object into a dict matching SCHEMA_USERS."""
+    avatars = raw.get("avatarUrls") or {}
+    return {
+        "account_id":    _safe_str(raw.get("accountId")),
+        "display_name":  _safe_str(raw.get("displayName")),
+        "email_address": _safe_str(raw.get("emailAddress")),
+        "account_type":  _safe_str(raw.get("accountType")),
+        "active":        raw.get("active"),
+        "timezone":      _safe_str(raw.get("timeZone")),
+        "locale":        _safe_str(raw.get("locale")),
+        "avatar_url":    _safe_str(avatars.get("48x48")),
+        "extracted_at":  extracted_at,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 7 – LAKEHOUSE TABLE MANAGER
+# ─────────────────────────────────────────────────────────────────────────────
+
+class LakehouseManager:
+    """
+    Manages all Delta table DDL and DML operations in Fabric Lakehouse.
+
+    • create_tables_if_not_exist()  – idempotent DDL
+    • upsert_issues()               – MERGE on issue_id
+    • upsert_changelog()            – INSERT new rows only (append-only)
+    • upsert_users()                – MERGE on account_id
+    • get_watermark()               – reads last successful run timestamp
+    • update_watermark()            – writes / updates watermark row
+    """
+
+    def __init__(self, schema: str):
+        self.schema = schema
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        spark.sql(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
+        log.info(f"Schema '{self.schema}' is ready.")
+
+    def _tbl(self, name: str) -> str:
+        """Return fully qualified table reference."""
+        return f"{self.schema}.{name}"
+
+    # ── DDL ──────────────────────────────────────────────────────────────────
+
+    def create_tables_if_not_exist(self) -> None:
+        """Create all four Delta tables if they do not already exist."""
+        log.info("Ensuring Delta tables exist …")
+
+        spark.sql(f"""
+            CREATE TABLE IF NOT EXISTS {self._tbl('jira_issues')} (
+                issue_id                   STRING    NOT NULL,
+                issue_key                  STRING    NOT NULL,
+                project_id                 STRING,
+                project_key                STRING,
+                project_name               STRING,
+                summary                    STRING,
+                description                STRING,
+                issue_type                 STRING,
+                status                     STRING,
+                status_category            STRING,
+                priority                   STRING,
+                resolution                 STRING,
+                resolution_date            TIMESTAMP,
+                assignee_account_id        STRING,
+                assignee_display_name      STRING,
+                reporter_account_id        STRING,
+                reporter_display_name      STRING,
+                creator_account_id         STRING,
+                labels                     STRING,
+                components                 STRING,
+                fix_versions               STRING,
+                affects_versions           STRING,
+                epic_key                   STRING,
+                parent_key                 STRING,
+                story_points               FLOAT,
+                original_estimate_seconds  BIGINT,
+                time_spent_seconds         BIGINT,
+                sprint_name                STRING,
+                sprint_state               STRING,
+                environment                STRING,
+                due_date                   STRING,
+                created_date               TIMESTAMP,
+                updated_date               TIMESTAMP,
+                extracted_at               TIMESTAMP NOT NULL
+            ) USING DELTA
+        """)
+
+        spark.sql(f"""
+            CREATE TABLE IF NOT EXISTS {self._tbl('jira_changelog')} (
+                changelog_id        STRING    NOT NULL,
+                issue_id            STRING    NOT NULL,
+                issue_key           STRING    NOT NULL,
+                author_account_id   STRING,
+                author_display_name STRING,
+                change_created      TIMESTAMP,
+                field_name          STRING,
+                field_type          STRING,
+                from_value          STRING,
+                from_id             STRING,
+                to_value            STRING,
+                to_id               STRING,
+                extracted_at        TIMESTAMP NOT NULL
+            ) USING DELTA
+        """)
+
+        spark.sql(f"""
+            CREATE TABLE IF NOT EXISTS {self._tbl('jira_users')} (
+                account_id    STRING    NOT NULL,
+                display_name  STRING,
+                email_address STRING,
+                account_type  STRING,
+                active        BOOLEAN,
+                timezone      STRING,
+                locale        STRING,
+                avatar_url    STRING,
+                extracted_at  TIMESTAMP NOT NULL
+            ) USING DELTA
+        """)
+
+        spark.sql(f"""
+            CREATE TABLE IF NOT EXISTS {self._tbl('jira_sync_watermark')} (
+                entity_name       STRING    NOT NULL,
+                last_updated_date TIMESTAMP,
+                last_run_at       TIMESTAMP,
+                records_fetched   BIGINT,
+                status            STRING
+            ) USING DELTA
+        """)
+
+        log.info("All Delta tables are ready.")
+
+    # ── Watermark ─────────────────────────────────────────────────────────────
+
+    def get_watermark(self, entity: str) -> Optional[datetime]:
+        """
+        Return the last_updated_date for *entity* where status = 'SUCCESS'.
+        Returns None if no successful run exists yet (triggers full load).
+        """
+        try:
+            rows = spark.sql(f"""
+                SELECT last_updated_date
+                FROM   {self._tbl('jira_sync_watermark')}
+                WHERE  entity_name = '{entity}'
+                AND    status      = 'SUCCESS'
+            """).collect()
+            if rows and rows[0]["last_updated_date"]:
+                return rows[0]["last_updated_date"].replace(tzinfo=None)
+        except Exception:
+            pass
+        return None
+
+    def update_watermark(
+        self,
+        entity: str,
+        last_updated_date: Optional[datetime],
+        records_fetched: int,
+        status: str,
+    ) -> None:
+        rows = [{
+            "entity_name":       entity,
+            "last_updated_date": last_updated_date,
+            "last_run_at":       datetime.utcnow(),
+            "records_fetched":   records_fetched,
+            "status":            status,
+        }]
+        df = spark.createDataFrame(rows, schema=SCHEMA_WATERMARK)
+        df.createOrReplaceTempView("_wm_staging")
+        spark.sql(f"""
+            MERGE INTO {self._tbl('jira_sync_watermark')} AS t
+            USING _wm_staging AS s ON t.entity_name = s.entity_name
+            WHEN MATCHED     THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT  *
+        """)
+        log.info(f"Watermark updated  entity={entity}  status={status}  "
+                 f"watermark={last_updated_date}  records={records_fetched}")
+
+    # ── DML (Upserts) ─────────────────────────────────────────────────────────
+
+    def upsert_issues(self, rows: List[Dict]) -> None:
+        if not rows:
+            log.info("No issues to upsert.")
+            return
+        df = spark.createDataFrame(rows, schema=SCHEMA_ISSUES)
+        df.createOrReplaceTempView("_issues_stg")
+        spark.sql(f"""
+            MERGE INTO {self._tbl('jira_issues')} AS t
+            USING _issues_stg AS s ON t.issue_id = s.issue_id
+            WHEN MATCHED AND s.updated_date > t.updated_date
+                THEN UPDATE SET *
+            WHEN NOT MATCHED
+                THEN INSERT *
+        """)
+        log.info(f"Issues upserted: {len(rows)} rows")
+
+    def upsert_changelog(self, rows: List[Dict]) -> None:
+        """
+        Changelog is append-only (JIRA never modifies historical entries).
+        Only rows whose changelog_id does not exist in the target are inserted.
+        """
+        if not rows:
+            log.info("No changelog entries to insert.")
+            return
+        df = spark.createDataFrame(rows, schema=SCHEMA_CHANGELOG)
+        df.createOrReplaceTempView("_cl_stg")
+        spark.sql(f"""
+            MERGE INTO {self._tbl('jira_changelog')} AS t
+            USING _cl_stg AS s ON t.changelog_id = s.changelog_id
+            WHEN NOT MATCHED THEN INSERT *
+        """)
+        log.info(f"Changelog inserted: {len(rows)} rows")
+
+    def upsert_users(self, rows: List[Dict]) -> None:
+        if not rows:
+            log.info("No users to upsert.")
+            return
+        df = spark.createDataFrame(rows, schema=SCHEMA_USERS)
+        df.createOrReplaceTempView("_users_stg")
+        spark.sql(f"""
+            MERGE INTO {self._tbl('jira_users')} AS t
+            USING _users_stg AS s ON t.account_id = s.account_id
+            WHEN MATCHED     THEN UPDATE SET *
+            WHEN NOT MATCHED THEN INSERT  *
+        """)
+        log.info(f"Users upserted: {len(rows)} rows")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 8 – JQL BUILDER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def build_jql(watermark: Optional[datetime], project_filter: str) -> str:
+    """
+    Construct the JQL query for the issue search.
+
+    • If watermark is set  → incremental:  updated >= "YYYY-MM-DD HH:mm"
+    • If watermark is None → full load (no date constraint)
+    • project_filter       → ANDed in when provided
+    """
+    conditions: List[str] = []
+
+    if project_filter:
+        conditions.append(project_filter)
+
+    if watermark:
+        # Subtract 5 minutes to guard against clock-skew edge cases
+        from datetime import timedelta
+        safe_wm = watermark - timedelta(minutes=5)
+        wm_str  = safe_wm.strftime("%Y-%m-%d %H:%M")
+        conditions.append(f'updated >= "{wm_str}"')
+
+    jql = " AND ".join(conditions)
+    jql += (" " if jql else "") + "ORDER BY updated ASC"
+    return jql.strip()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 9 – PIPELINE ORCHESTRATOR
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Fields requested from the JIRA Search API
+# (requesting only what we need reduces payload size)
+_ISSUE_FIELDS = [
+    "summary", "description", "issuetype", "status", "priority",
+    "resolution", "resolutiondate", "assignee", "reporter", "creator",
+    "project", "labels", "components", "fixVersions", "versions",
+    "parent", "timetracking", "timeoriginalestimate", "timespent",
+    "duedate", "created", "updated", "environment",
+    CONFIG["STORY_POINTS_FIELD"],
+    CONFIG["SPRINT_FIELD"],
+    CONFIG["EPIC_LINK_FIELD"],
+]
+
+
+def run_pipeline() -> None:
+    """
+    Main entry point.  Orchestrates the three extraction steps:
+
+      Step 1 – Users       (full refresh every run)
+      Step 2 – Issues      (incremental via JQL watermark)
+      Step 3 – Changelog   (fetched per-issue during Step 2)
+    """
+    cfg    = CONFIG
+    client = JiraClient(
+        base_url      = cfg["JIRA_BASE_URL"],
+        email         = cfg["JIRA_EMAIL"],
+        api_token     = cfg["JIRA_API_TOKEN"],
+        page_size     = cfg["PAGE_SIZE"],
+        sleep_seconds = cfg["API_SLEEP_SECONDS"],
+        max_retries   = cfg["MAX_RETRIES"],
+    )
+    lh = LakehouseManager(schema=cfg["LAKEHOUSE_SCHEMA"])
+    lh.create_tables_if_not_exist()
+
+    extracted_at = datetime.utcnow()
+
+    # ── Summary counters (for final report) ──────────────────────────────────
+    counts = {"users": 0, "issues": 0, "changelog": 0}
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  STEP 1 – USERS  (full refresh – user counts are small, no watermark)
+    # ════════════════════════════════════════════════════════════════════════
+    log.info("=" * 65)
+    log.info("STEP 1/2  Users")
+    log.info("=" * 65)
+    try:
+        raw_users  = client.get_users()
+        user_rows  = [
+            parse_user(u, extracted_at)
+            for u in raw_users
+            if u.get("accountId")           # skip system/anonymous entries
+        ]
+        lh.upsert_users(user_rows)
+        lh.update_watermark("users", extracted_at, len(user_rows), "SUCCESS")
+        counts["users"] = len(user_rows)
+    except Exception as exc:
+        log.error(f"Users step failed: {exc}", exc_info=True)
+        lh.update_watermark("users", None, 0, "FAILED")
+        # Non-fatal – continue with issues
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  STEP 2 – ISSUES + CHANGELOG  (incremental)
+    # ════════════════════════════════════════════════════════════════════════
+    log.info("=" * 65)
+    log.info("STEP 2/2  Issues + Changelog")
+    log.info("=" * 65)
+
+    watermark = lh.get_watermark("issues")
+    if watermark:
+        log.info(f"Incremental mode – watermark : {watermark}")
+    else:
+        log.info("No prior watermark found – performing FULL load.")
+
+    jql = build_jql(watermark, cfg["JQL_PROJECT_FILTER"])
+    log.info(f"JQL : {jql}")
+
+    issue_rows:     List[Dict] = []
+    changelog_rows: List[Dict] = []
+    max_updated: Optional[datetime] = watermark   # will advance as we process
+
+    try:
+        raw_issues = client.get_issues(jql=jql, fields=_ISSUE_FIELDS)
+
+        total = len(raw_issues)
+        for idx, raw in enumerate(raw_issues, start=1):
+            issue_id  = raw.get("id",  "")
+            issue_key = raw.get("key", "")
+
+            # ── Parse issue ──────────────────────────────────────────────────
+            parsed = parse_issue(raw, cfg, extracted_at)
+            issue_rows.append(parsed)
+
+            # Advance watermark
+            if parsed["updated_date"]:
+                if max_updated is None or parsed["updated_date"] > max_updated:
+                    max_updated = parsed["updated_date"]
+
+            # ── Fetch + parse changelog ──────────────────────────────────────
+            log.info(f"  [{idx:>5}/{total}]  Changelog for {issue_key} …")
+            try:
+                histories = client.get_issue_changelog(issue_id)
+                cl_rows   = parse_changelog(issue_id, issue_key, histories, extracted_at)
+                changelog_rows.extend(cl_rows)
+            except Exception as cl_exc:
+                log.warning(f"  Changelog fetch failed for {issue_key}: {cl_exc}")
+
+        # ── Write to Lakehouse ───────────────────────────────────────────────
+        lh.upsert_issues(issue_rows)
+        lh.upsert_changelog(changelog_rows)
+        lh.update_watermark("issues", max_updated, len(issue_rows), "SUCCESS")
+
+        counts["issues"]    = len(issue_rows)
+        counts["changelog"] = len(changelog_rows)
+
+    except Exception as exc:
+        log.error(f"Issues/Changelog step failed: {exc}", exc_info=True)
+        lh.update_watermark("issues", watermark, 0, "FAILED")
+        raise
+
+    # ── Final summary ────────────────────────────────────────────────────────
+    log.info("=" * 65)
+    log.info("✅  Pipeline complete")
+    log.info(f"    Users          : {counts['users']:>7,}")
+    log.info(f"    Issues         : {counts['issues']:>7,}")
+    log.info(f"    Changelog rows : {counts['changelog']:>7,}")
+    log.info(f"    Next watermark : {max_updated}")
+    log.info("=" * 65)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 10 – USEFUL ANALYTICAL VIEWS  (run manually after pipeline)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+#  Copy and paste the queries below into separate notebook cells to explore
+#  the data once the pipeline has run.
+#
+# ── Status Transition Timeline per Ticket ────────────────────────────────────
+#
+#  SELECT
+#      issue_key,
+#      from_value                                               AS from_status,
+#      to_value                                                 AS to_status,
+#      change_created                                           AS transitioned_at,
+#      author_display_name                                      AS transitioned_by,
+#      LEAD(change_created) OVER (
+#          PARTITION BY issue_key ORDER BY change_created
+#      )                                                        AS next_transition_at,
+#      DATEDIFF(
+#          LEAD(change_created) OVER (
+#              PARTITION BY issue_key ORDER BY change_created),
+#          change_created
+#      )                                                        AS days_in_status
+#  FROM  jira_raw.jira_changelog
+#  WHERE field_name = 'status'
+#  ORDER BY issue_key, change_created;
+#
+# ── Cycle Time per Issue (To Do → Done) ──────────────────────────────────────
+#
+#  WITH status_times AS (
+#      SELECT
+#          issue_key,
+#          MIN(CASE WHEN to_value = 'In Progress' THEN change_created END) AS started_at,
+#          MAX(CASE WHEN to_value = 'Done'        THEN change_created END) AS done_at
+#      FROM  jira_raw.jira_changelog
+#      WHERE field_name = 'status'
+#      GROUP BY issue_key
+#  )
+#  SELECT
+#      s.issue_key,
+#      i.summary,
+#      i.assignee_display_name,
+#      s.started_at,
+#      s.done_at,
+#      DATEDIFF(s.done_at, s.started_at) AS cycle_days
+#  FROM  status_times   s
+#  JOIN  jira_raw.jira_issues i ON i.issue_key = s.issue_key
+#  WHERE s.started_at IS NOT NULL
+#  ORDER BY cycle_days DESC;
+#
+# ── Issues Reopened (Done → In Progress) ─────────────────────────────────────
+#
+#  SELECT
+#      issue_key,
+#      COUNT(*) AS reopen_count
+#  FROM  jira_raw.jira_changelog
+#  WHERE field_name  = 'status'
+#  AND   from_value  = 'Done'
+#  AND   to_value    = 'In Progress'
+#  GROUP BY issue_key
+#  ORDER BY reopen_count DESC;
+#
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECTION 11 – ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
+
+run_pipeline()
